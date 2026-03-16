@@ -1,6 +1,7 @@
 package testcases
 
 import (
+	"fmt"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -75,7 +76,7 @@ func (tc *datasourcesTestCase) Setup(t *testing.T, helper *apis.K8sTestHelper) b
 	})
 	tc.testdata = append(tc.testdata, ds.UID)
 
-	return false // TODO, should be true should be supported by mode0 (legacy API)
+	return true
 }
 
 func (tc *datasourcesTestCase) Verify(t *testing.T, helper *apis.K8sTestHelper, shouldExist bool) {
@@ -85,6 +86,7 @@ func (tc *datasourcesTestCase) Verify(t *testing.T, helper *apis.K8sTestHelper, 
 	if shouldExist {
 		expectedTestDataCount = len(tc.testdata)
 	}
+	t.Log(fmt.Sprintf("expectedTestDataCount=%d shouldExist=%#v", expectedTestDataCount, shouldExist))
 
 	orgID := helper.Org1.OrgID
 	namespace := authlib.OrgNamespaceFormatter(orgID)
