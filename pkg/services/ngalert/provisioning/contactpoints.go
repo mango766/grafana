@@ -38,12 +38,20 @@ type ContactPointService struct {
 	receiverService           receiverService
 	log                       log.Logger
 	resourcePermissions       ac.ReceiverPermissionsService
+	authz                     receiverAccessControlService
 }
 
 type receiverService interface {
 	GetReceivers(ctx context.Context, query models.GetReceiversQuery, user identity.Requester) ([]*models.Receiver, error)
 	RenameReceiverInDependentResources(ctx context.Context, orgID int64, route *legacy_storage.ConfigRevision, oldName, newName string, receiverProvenance models.Provenance) error
 	ReceiverNameUsedByRoutes(ctx context.Context, rev *legacy_storage.ConfigRevision, name string) bool
+}
+
+// receiverAccessControlService provides access control for receivers.
+type receiverAccessControlService interface {
+	AuthorizeCreate(context.Context, identity.Requester) error
+	AuthorizeUpdateByUID(context.Context, identity.Requester, string) error
+	AuthorizeDeleteByUID(context.Context, identity.Requester, string) error
 }
 
 func NewContactPointService(
@@ -55,6 +63,7 @@ func NewContactPointService(
 	log log.Logger,
 	nsStore AlertRuleNotificationSettingsStore,
 	resourcePermissions ac.ReceiverPermissionsService,
+	authz receiverAccessControlService,
 ) *ContactPointService {
 	return &ContactPointService{
 		configStore:               store,
@@ -65,6 +74,7 @@ func NewContactPointService(
 		log:                       log,
 		notificationSettingsStore: nsStore,
 		resourcePermissions:       resourcePermissions,
+		authz:                     authz,
 	}
 }
 
@@ -204,10 +214,18 @@ func (ecp *ContactPointService) CreateContactPoint(
 		if receiver.Name == contactPoint.Name {
 			receiver.GrafanaManagedReceivers = append(receiver.GrafanaManagedReceivers, grafanaReceiver)
 			receiverFound = true
+			if err := ecp.authz.AuthorizeUpdateByUID(ctx, user, models.NameToUid(receiver.Name)); err != nil {
+				return apimodels.EmbeddedContactPoint{}, err
+			}
+
 		}
 	}
 
 	if !receiverFound {
+		if err := ecp.authz.AuthorizeCreate(ctx, user); err != nil {
+			return apimodels.EmbeddedContactPoint{}, err
+		}
+
 		revision.Config.AlertmanagerConfig.Receivers = append(revision.Config.AlertmanagerConfig.Receivers, &apimodels.PostableApiReceiver{
 			Receiver: apimodels.Receiver{
 				Name: grafanaReceiver.Name,
@@ -238,7 +256,7 @@ func (ecp *ContactPointService) CreateContactPoint(
 	return contactPoint, nil
 }
 
-func (ecp *ContactPointService) UpdateContactPoint(ctx context.Context, orgID int64, contactPoint apimodels.EmbeddedContactPoint, provenance models.Provenance) error {
+func (ecp *ContactPointService) UpdateContactPoint(ctx context.Context, orgID int64, contactPoint apimodels.EmbeddedContactPoint, provenance models.Provenance, user identity.Requester) error {
 	// set all redacted values with the latest known value from the store
 	if contactPoint.Settings == nil {
 		return fmt.Errorf("%w: %s", ErrValidation, "settings should not be empty")
@@ -315,6 +333,31 @@ func (ecp *ContactPointService) UpdateContactPoint(ctx context.Context, orgID in
 	}
 	oldReceiverName := *oldReceiverNameRef
 
+	if mergedReceiver.Name != oldReceiverName && oldReceiverName != "" {
+		if newReceiverCreated {
+			if err := ecp.authz.AuthorizeCreate(ctx, user); err != nil {
+				return err
+			}
+		} else {
+			if err := ecp.authz.AuthorizeUpdateByUID(ctx, user, models.NameToUid(mergedReceiver.Name)); err != nil {
+				return err
+			}
+		}
+		if fullRemoval {
+			if err := ecp.authz.AuthorizeDeleteByUID(ctx, user, models.NameToUid(oldReceiverName)); err != nil {
+				return err
+			}
+		} else {
+			if err := ecp.authz.AuthorizeUpdateByUID(ctx, user, models.NameToUid(oldReceiverName)); err != nil {
+				return err
+			}
+		}
+	} else {
+		if err := ecp.authz.AuthorizeUpdateByUID(ctx, user, models.NameToUid(mergedReceiver.Name)); err != nil {
+			return err
+		}
+	}
+
 	err = ecp.xact.InTransaction(ctx, func(ctx context.Context) error {
 		if mergedReceiver.Name != oldReceiverName && oldReceiverName != "" {
 			if newReceiverCreated {
@@ -348,7 +391,7 @@ func (ecp *ContactPointService) UpdateContactPoint(ctx context.Context, orgID in
 	return nil
 }
 
-func (ecp *ContactPointService) DeleteContactPoint(ctx context.Context, orgID int64, uid string) error {
+func (ecp *ContactPointService) DeleteContactPoint(ctx context.Context, orgID int64, uid string, user identity.Requester) error {
 	revision, err := ecp.configStore.Get(ctx, orgID)
 	if err != nil {
 		return err
@@ -376,6 +419,16 @@ func (ecp *ContactPointService) DeleteContactPoint(ctx context.Context, orgID in
 	}
 	if fullRemoval && name != "" && ecp.receiverService.ReceiverNameUsedByRoutes(ctx, revision, name) {
 		return ErrContactPointReferenced.Errorf("")
+	}
+
+	if fullRemoval {
+		if err := ecp.authz.AuthorizeDeleteByUID(ctx, user, models.NameToUid(name)); err != nil {
+			return err
+		}
+	} else {
+		if err := ecp.authz.AuthorizeUpdateByUID(ctx, user, models.NameToUid(name)); err != nil {
+			return err
+		}
 	}
 
 	return ecp.xact.InTransaction(ctx, func(ctx context.Context) error {
