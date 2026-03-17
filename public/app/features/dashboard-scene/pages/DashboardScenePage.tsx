@@ -2,6 +2,8 @@ import { useEffect, useRef } from 'react';
 import { Params, useParams } from 'react-router-dom-v5-compat';
 import { usePrevious } from 'react-use';
 
+import '../mutation-api/DashboardMutationBehavior';
+
 import { PageLayoutType } from '@grafana/data';
 import { locationService } from '@grafana/runtime';
 import { UrlSyncContextProvider } from '@grafana/scenes';
